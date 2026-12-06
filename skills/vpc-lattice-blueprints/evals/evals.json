@@ -84,6 +84,29 @@
         "Notes auth decisions appear in access logs and can be used to verify the lockdown",
         "Warns that unsigned or non-allowed callers will receive 403 AccessDeniedException"
       ]
+    },
+    {
+      "id": "task06",
+      "prompt": "We deployed the multi-account centralized pattern. The network team owns the service network and wants CloudWatch metrics for the shared Aurora resource configuration, but sees nothing in their account. Where are the metrics, and what should we alarm on?",
+      "assertions": [
+        "States VPC resource metrics are published to the AWS/VpcLattice namespace with nothing to enable",
+        "Explains the provider-side metrics go to the account that owns the resource gateway (the provider account), not the service network owner",
+        "Explains the consumer account sees metrics for its own service network VPC association, and the service network owner receives neither",
+        "Notes metrics are reported only for minutes with traffic, so no data points can mean no traffic",
+        "Suggests alarming on PacketsDropped (resource unhealthy or unreachable from the gateway) and PortAllocationErrors",
+        "States PortAllocationErrors is fixed by a new resource gateway with more IPv4 addresses per interface or more Availability Zones, since neither can be changed on an existing gateway"
+      ]
+    },
+    {
+      "id": "task07",
+      "prompt": "I changed the private DNS preference on our consumer VPC association to SPECIFIED_DOMAINS_ONLY after the RDS resource configuration was already connected, and nothing changed. Why, and how do I apply it?",
+      "assertions": [
+        "States private DNS settings can be changed after creation, but only resource configurations connected afterwards use them",
+        "Explains existing connections keep their records until the VPC association is re-created or the service network owner removes and re-adds the resource configuration, and that both interrupt connectivity",
+        "Notes that a VPC association update must repeat every DNS option to keep, because omitted options reset to defaults",
+        "Mentions the Terraform AWS provider currently replaces the association on this change, so the plan should be read before applying",
+        "Notes the first connection to claim a domain name in a VPC keeps it, and suggests resolving the name from an instance to confirm"
+      ]
     }
   ]
 }
