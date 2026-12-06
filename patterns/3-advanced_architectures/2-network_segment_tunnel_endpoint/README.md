@@ -23,7 +23,7 @@ Choose a CIDR resource configuration when the consumer needs network-level reach
 | Component | Details |
 |-----------|---------|
 | **Provider VPC** (`10.1.0.0/16`) | Workload subnets `10.1.2.0/24` and `10.1.3.0/24` (the shared segment), with a web host in each, plus resource gateway subnets |
-| **Resource gateway** | IPv4 resource gateway with DNS resolution set to `IN_VPC` (required for CIDR resource configurations, and immutable). Its security group only allows TCP 80 to the segment |
+| **Resource gateway** | IPv4 resource gateway with DNS resolution set to `IN_VPC` (required for CIDR resource configurations). Its security group only allows TCP 80 to the segment |
 | **Resource configuration** | CIDR type, covering the two workload subnets, port 80 only |
 | **Consumer VPC** (`10.0.0.0/16`) | EC2 instances (1 per AZ) that reach the segment through the tunnel endpoint, and an EC2 Instance Connect endpoint |
 | **Tunnel VPC endpoint** | One ENI per AZ, in the same AZs as the resource gateway. Its security group allows UDP 6081 from the consumer instances |

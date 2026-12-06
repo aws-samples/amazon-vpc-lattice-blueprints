@@ -21,6 +21,8 @@ This section demonstrates how Amazon VPC Lattice operates **across multiple AWS 
 
 Both patterns share the same building blocks so the comparison stays focused on the multi-account model: a **provider account** exposing a Lambda-backed VPC Lattice **service** (HTTPS 443 listener) *and* an Aurora **resource configuration** (with its RDS-managed credentials shared cross-account via Secrets Manager + a customer-managed KMS key), and a **consumer VPC** with EC2 instances (1 per AZ) reached through an EC2 Instance Connect endpoint. VPC Lattice **access logging** is enabled by default. The only difference is **who owns the service network** — a central network account (centralized) or each consumer (distributed).
 
+In both models, the [CloudWatch metrics](https://docs.aws.amazon.com/vpc-lattice/latest/ug/monitoring-cloudwatch.html) for the Aurora resource configuration go to the account that owns the resource gateway (the provider) and to the account that owns each consumer VPC association; the service network owner receives none. If the provider VPC is itself shared through AWS RAM, a participant account can create the [resource gateway](https://docs.aws.amazon.com/vpc-lattice/latest/ug/resource-gateway.html) in a shared subnet with a security group it owns; it then owns the resource configurations and receives the provider-side metrics, not the VPC owner.
+
 > **RAM sharing scope**: For simplicity these examples share resources with the **entire AWS Organization**. In production, share only with the specific account IDs that need access (least privilege).
 
 ## Choosing Between Patterns
