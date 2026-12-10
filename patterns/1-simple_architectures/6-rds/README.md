@@ -12,7 +12,7 @@ From the consumer EC2 instance, the Aurora endpoint resolves to a VPC Lattice-ma
 |-----------|---------|
 | **Provider VPC** (`10.0.0.0/16`) | Resource-gateway subnet tier + database subnet tier across the configured Availability Zones |
 | **Amazon Aurora MySQL cluster** | `aurora-mysql` cluster + instance; primary credentials **managed by RDS in AWS Secrets Manager** (`manage_master_user_password` / `ManageMasterUserPassword`) — no password is ever defined in code |
-| **VPC Lattice resource gateway** | DUALSTACK, deployed into the provider VPC's resource-gateway subnets |
+| **VPC Lattice resource gateway** | DUALSTACK, deployed into the provider VPC's resource-gateway subnets, with the default number of IPv4 addresses per network interface (16) |
 | **VPC Lattice resource configuration** | `type = ARN`, pointing at the Aurora cluster ARN |
 | **VPC Lattice service network** | The resource configuration is associated to it |
 | **Consumer VPC** (`10.0.0.0/16`) | Associated to the service network with private DNS enabled (`ALL_DOMAINS`), plus a **consumer EC2 instance** (with a scoped IAM role to read the RDS-managed secret) used to run the connectivity tests, and a **Secrets Manager interface VPC endpoint** so the instance can read the secret privately |
@@ -174,6 +174,8 @@ SHOW DATABASES;
 ```
 
 A successful login and query response confirms the consumer instance reached Aurora over raw TCP (MySQL, port 3306) through the VPC Lattice **resource gateway** and **resource configuration**.
+
+You can also check the connection in CloudWatch. VPC Lattice publishes [metrics](https://docs.aws.amazon.com/vpc-lattice/latest/ug/monitoring-cloudwatch.html) for VPC resources in the `AWS/VpcLattice` namespace with nothing to enable, for each minute with traffic. This pattern keeps the resource gateway and the consumer VPC association in one account, so you see both sides; in the console, open **Metrics**, choose **VpcLattice**, then **Resource Configuration Id**. `NewFlows` counts the MySQL connections you just opened. To read the other metrics, see [A connection to a VPC resource fails or times out](../../../README.md#a-connection-to-a-vpc-resource-fails-or-times-out).
 
 </details>
 

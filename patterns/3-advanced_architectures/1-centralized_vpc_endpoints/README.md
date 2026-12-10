@@ -16,7 +16,7 @@ The same centralized endpoints are consumed in **two ways**, each with its own s
 
 - **No NAT with overlapping CIDRs**. VPC Lattice brokers the connection, so the consumer and endpoints VPCs can share the same address space with no NAT or re-addressing.
 - **Automatic DNS resolution**. Private DNS on the VPC association resolves the normal `<service>.<region>.amazonaws.com` name through VPC Lattice, with no Route 53 private hosted zones or per-consumer DNS plumbing.
-- **Central logging**. Access logs on the service network and on the resource configurations record every connection, however many consumers you associate.
+- **Central logging**. Access logs on the service network and on the resource configurations record every connection, however many consumers you associate, and [CloudWatch metrics](https://docs.aws.amazon.com/vpc-lattice/latest/ug/monitoring-cloudwatch.html) for each resource configuration (each child too) go to the account that owns the resource gateway.
 
 ## What gets deployed
 
@@ -62,6 +62,7 @@ A resource configuration carries one custom domain, and VPC Lattice manages a pr
 
 - **Group**: a good fit when consumer VPCs should reach AWS services **only** through the centralized endpoints (for example, highly regulated environments), and it scales the endpoint list at one charge. Child domains must be subdomains of the group domain, so endpoints outside it (such as dual-stack names under `*.api.aws`) need their own single configuration and association. You can also narrow the scope with a per-service group domain (e.g. `ecr.<region>.amazonaws.com` covering `ecr` and `dkr.ecr`), so nothing outside that service is affected.
 - **Single**: a good fit when consumers also use AWS services you haven't centralized, as each zone covers exactly one service name. Each endpoint adds its own configuration, association and hourly charge, and any domain works (including `*.api.aws` names).
+- The consumer VPC association's [private DNS settings](https://docs.aws.amazon.com/vpc-lattice/latest/ug/resource-configuration.html#update-private-dns-settings) (on or off, preference and specified domains) can be updated in place after deployment. An update applies only to resource configurations connected after it. Those already connected keep their DNS records until you re-create the VPC association, which interrupts connectivity.
 - Custom domain names can't be changed after creation, and there are quotas on resource configurations (per Region, per group, and associated per service network). Review the current values in the [VPC Lattice quotas](https://docs.aws.amazon.com/vpc-lattice/latest/ug/quotas.html) documentation before scaling the endpoint list.
 
 ## Implementation

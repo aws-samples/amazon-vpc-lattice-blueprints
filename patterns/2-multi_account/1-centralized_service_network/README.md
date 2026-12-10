@@ -101,6 +101,8 @@ mysql -h <aurora-endpoint> -u admin -p
 
 **Expected Result**: `dig` returns an address in `129.224.0.x/17` (IPv6 `fd00:ec2:80::/64`), and `mysql` opens a session — the consumer reaches Aurora cross-account through the resource configuration and authenticates with the shared credentials.
 
+**Where the metrics land**: VPC Lattice publishes [CloudWatch metrics](https://docs.aws.amazon.com/vpc-lattice/latest/ug/monitoring-cloudwatch.html) for this connection in the `AWS/VpcLattice` namespace of two accounts. The **provider account** owns the resource gateway, so it sees them per resource gateway, resource configuration and service network resource association. The **consumer account** sees the traffic of its own service network VPC association. The **network account** owns the service network and receives neither.
+
 </details>
 
 ## Cleanup

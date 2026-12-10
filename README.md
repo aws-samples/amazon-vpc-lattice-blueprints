@@ -28,7 +28,7 @@ VPC Lattice and load balancers solve different problems. An Application Load Bal
 
 - **Connectivity without infrastructure to manage**: connect services across VPCs and accounts without standing up and operating load balancers, proxies, or NAT.
 - **Identity-based access control**: gate every service with [auth policies](https://docs.aws.amazon.com/vpc-lattice/latest/ug/auth-policies.html) and SigV4 request signing, so authorization is based on IAM identity rather than network location. See the [Auth Policies & SigV4 toolkit](./patterns/4-auth_policies/).
-- **Built-in observability**: [access logging](https://docs.aws.amazon.com/vpc-lattice/latest/ug/monitoring-access-logs.html) for every request (client, path, status, auth result) with no sidecars to deploy.
+- **Built-in observability**: [access logging](https://docs.aws.amazon.com/vpc-lattice/latest/ug/monitoring-access-logs.html) for every request (client, path, status, auth result) with no sidecars to deploy, and [CloudWatch metrics](https://docs.aws.amazon.com/vpc-lattice/latest/ug/monitoring-cloudwatch.html).
 - **Cross-account sharing**: share a service network across accounts with [AWS Resource Access Manager (RAM)](https://docs.aws.amazon.com/vpc-lattice/latest/ug/sharing.html) for centralized or distributed governance. See the [Multi-AWS Account pattern](./patterns/2-multi_account/).
 
 In short: reach for an ALB when you need internet-facing or VPC-internal application load balancing; reach for VPC Lattice when you need a secure, observable service mesh that spans VPCs and accounts.
@@ -106,6 +106,7 @@ These are the building blocks the patterns compose. For the full configuration o
 | [Service network VPC endpoint](https://docs.aws.amazon.com/vpc-lattice/latest/ug/service-network-associations.html#service-network-vpc-endpoint-associations) | An AWS PrivateLink endpoint that reaches a service network from **outside** the VPC — over VPC peering, Transit Gateway, Direct Connect, or VPN — for hybrid and cross-Region access. |
 | [Auth policy](https://docs.aws.amazon.com/vpc-lattice/latest/ug/auth-policies.html) | IAM resource-based policy at service-network and/or service scope for identity-based access control with SigV4 request signing. |
 | [Access logging](https://docs.aws.amazon.com/vpc-lattice/latest/ug/monitoring-access-logs.html) | Per-request logs (client, path, status, auth result) to [CloudWatch Logs](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/WhatIsCloudWatchLogs.html), [Amazon S3](https://aws.amazon.com/pm/serv-s3/), or [Amazon Data Firehose](https://aws.amazon.com/firehose/). |
+| [CloudWatch metrics](https://docs.aws.amazon.com/vpc-lattice/latest/ug/monitoring-cloudwatch.html) | Metrics in the `AWS/VpcLattice` namespace for services and target groups (requests, response codes, request time) and for VPC resources (`BytesProcessed`, `PacketsDropped`, `NewFlows`, `ActiveFlows`, `PortAllocationErrors`). For VPC resources, the resource gateway owner sees them per gateway, resource configuration and association; the consumer that owns the VPC endpoint or VPC association sees its own connection. |
 
 For private-DNS behaviour, custom domains, and the full detail of each construct, see the [Amazon VPC Lattice User Guide](https://docs.aws.amazon.com/vpc-lattice/latest/ug/what-is-vpc-lattice.html).
 
@@ -167,6 +168,8 @@ From an associated VPC, a **service** name should resolve to a **link-local** ad
 - Ensure the VPC has **DNS resolution** and **DNS hostnames** enabled.
 - Ensure the consumer VPC's **service network association is `Active`**.
 - For **custom domain names** or **VPC resources**, confirm the private hosted zone (or the managed PHZ selected via [DNS preferences](https://docs.aws.amazon.com/vpc-lattice/latest/ug/resource-configuration.html#custom-domain-name-resource-consumers)) is associated to the consumer VPC.
+- If you **changed private DNS settings** on the VPC association or VPC endpoint after creation, only resource configurations connected afterwards use them. Re-create the endpoint or association, or have the service network owner remove and re-add the resource configuration (both interrupt connectivity). See [Update private DNS settings](https://docs.aws.amazon.com/vpc-lattice/latest/ug/resource-configuration.html#update-private-dns-settings).
+- The **first connection to claim a domain name in a VPC keeps it.** If another endpoint or association in the same VPC already connected a resource configuration with that name, or you associated your own private hosted zone for the same domain, the name gets no record. On a VPC endpoint, `aws ec2 describe-vpc-endpoint-associations` shows `PrivateDnsAlreadyExists`.
 
 ### Targets show Unhealthy
 
@@ -177,6 +180,12 @@ From an associated VPC, a **service** name should resolve to a **link-local** ad
 ### A signed request returns 403 (auth policies)
 
 - For `AWS_IAM` services, a `403 AccessDeniedException` means the request was **denied by the auth policy** (or was unsigned). Confirm the caller is a principal the [auth policy](https://docs.aws.amazon.com/vpc-lattice/latest/ug/auth-policies.html) allows, and that the request is **SigV4-signed** for the `vpc-lattice-svcs` service.
+
+### A connection to a VPC resource fails or times out
+
+- Confirm the **resource association** (resource configuration ↔ service network) is `Active`, and that the resource gateway's security group allows outbound traffic to the resource and the resource allows inbound traffic from the gateway.
+- Read the [CloudWatch metrics](https://docs.aws.amazon.com/vpc-lattice/latest/ug/monitoring-cloudwatch.html) in the `AWS/VpcLattice` namespace **in the resource gateway owner's account** (the service network owner receives none). If that account shows no data points for the period, no connection reached the gateway, as metrics are published only for minutes with traffic. A rising `PacketsDropped` means the resource is unhealthy or unreachable from the gateway.
+- `PortAllocationErrors` means the gateway has run out of source ports: each IPv4 address on its network interfaces supports about 55,000 simultaneous connections per destination IP. The number of addresses per interface and the Availability Zones can't be changed on an existing gateway, so create a new one with more and re-create the resource configurations on it.
 
 ### Use access logs to see what happened
 
