@@ -1,0 +1,2 @@
+# GetDomainVerification is in boto3 1.41.0 and later; the Lambda runtime may ship an older one. Same pin as proxy_configuration/
+boto3==1.44.22

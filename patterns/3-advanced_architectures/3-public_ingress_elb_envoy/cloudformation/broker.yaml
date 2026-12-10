@@ -1,0 +1,453 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: 2010-09-09
+Description: Backend (TCP) - the MQTT broker (Eclipse Mosquitto on EC2) behind an internal Network Load Balancer in its own VPC, published in the service network as a VPC resource with the custom domain name mqtt.<DomainName>
+Transform: 'AWS::LanguageExtensions'
+
+# The custom resource's function code is a local path that the Makefile packages (aws cloudformation package)
+Metadata:
+  cfn-lint:
+    config:
+      ignore_checks:
+        - W3002
+
+Parameters:
+  Identifier:
+    Type: String
+    Description: Project identifier
+    Default: public-ingress
+  DomainName:
+    Type: String
+    Description: Domain the pattern serves (for example, edge.example.com)
+  PublicHostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Public hosted zone of DomainName, for the domain verification record
+  CertificateArn:
+    Type: String
+    Description: ACM certificate that covers *.<DomainName>, for the load balancer's TLS listener
+  ServiceNetworkId:
+    Type: String
+    Description: VPC Lattice service network (network.yaml)
+  BrokerInstanceProfile:
+    Type: String
+    Description: Instance profile of the broker (common.yaml)
+  BrokerInstanceType:
+    Type: String
+    Description: Instance type of the broker (Arm64)
+    Default: t4g.micro
+  BrokerImage:
+    Type: String
+    Description: Eclipse Mosquitto image in Amazon ECR Public, without the registry, pinned by tag and digest (Mosquitto 2.1 or later)
+    Default: docker/library/eclipse-mosquitto:2.1.4-alpine@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4
+  BrokerUserData:
+    Type: String
+    Description: Base64 of ../application/broker/user_data.sh.tpl, filled in by the Makefile
+  S3PrefixListId:
+    Type: String
+    Description: AWS-managed prefix list of Amazon S3 in the Region (com.amazonaws.<region>.s3), looked up by the Makefile
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Description: Amazon Linux 2023 (Arm64)
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+
+Mappings:
+  AzToIndex:
+    a:
+      Index: 0
+    b:
+      Index: 1
+  Subnets:
+    Workload:
+      Name: workload
+      a: 10.0.0.0/24
+      b: 10.0.1.0/24
+    Endpoints:
+      Name: endpoints
+      a: 10.0.2.0/28
+      b: 10.0.2.16/28
+    ResourceGateway:
+      Name: resourcegateway
+      a: 10.0.3.0/24
+      b: 10.0.4.0/24
+  Endpoints:
+    EcrApi:
+      Service: ecr.api
+    EcrDkr:
+      Service: ecr.dkr
+    Ssm:
+      Service: ssm
+    SsmMessages:
+      Service: ssmmessages
+
+Resources:
+  # ========== BROKER VPC ==========
+  # Private subnets only: no internet gateway or NAT gateway
+  BrokerVpc:
+    Type: AWS::EC2::VPC
+    # checkov:skip=CKV2_AWS_11:Demo VPC
+    # checkov:skip=CKV2_AWS_12:The default security group is unused; every resource has its own security group
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub broker-vpc-${Identifier}
+
+  'Fn::ForEach::SubnetTypes':
+    - Type
+    - [Workload, Endpoints, ResourceGateway]
+    - 'Fn::ForEach::SubnetAzs':
+        - AZ
+        - [a, b]
+        - '${Type}Subnet${AZ}':
+            Type: AWS::EC2::Subnet
+            Properties:
+              VpcId: !Ref BrokerVpc
+              AvailabilityZone: !Select [!FindInMap [AzToIndex, !Ref AZ, Index], !GetAZs '']
+              CidrBlock: !FindInMap [Subnets, !Ref Type, !Ref AZ]
+              Tags:
+                - Key: Name
+                  Value: !Join ['-', [broker-vpc, !FindInMap [Subnets, !Ref Type, Name], !Ref AZ, !Ref Identifier]]
+          '${Type}RouteTable${AZ}':
+            Type: AWS::EC2::RouteTable
+            Properties:
+              VpcId: !Ref BrokerVpc
+              Tags:
+                - Key: Name
+                  Value: !Join ['-', [broker-vpc, !FindInMap [Subnets, !Ref Type, Name], rt, !Ref AZ, !Ref Identifier]]
+          '${Type}SubnetRouteTable${AZ}':
+            Type: AWS::EC2::SubnetRouteTableAssociation
+            Properties:
+              SubnetId: !Ref
+                'Fn::Sub': '${Type}Subnet${AZ}'
+              RouteTableId: !Ref
+                'Fn::Sub': '${Type}RouteTable${AZ}'
+
+  # ---------- VPC ENDPOINTS ----------
+  'Fn::ForEach::InterfaceEndpoints':
+    - Endpoint
+    - [EcrApi, EcrDkr, Ssm, SsmMessages]
+    - '${Endpoint}Endpoint':
+        Type: AWS::EC2::VPCEndpoint
+        Properties:
+          VpcId: !Ref BrokerVpc
+          ServiceName: !Join ['.', [com.amazonaws, !Ref AWS::Region, !FindInMap [Endpoints, !Ref Endpoint, Service]]]
+          VpcEndpointType: Interface
+          PrivateDnsEnabled: true
+          SubnetIds:
+            - !Ref EndpointsSubneta
+            - !Ref EndpointsSubnetb
+          SecurityGroupIds:
+            - !Ref EndpointSecurityGroup
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref BrokerVpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref WorkloadRouteTablea
+        - !Ref WorkloadRouteTableb
+
+  # ---------- SECURITY GROUPS ----------
+  # Chain: resource gateway -> load balancer (8883, MQTT over TLS) -> broker (1883, MQTT)
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub endpoints-vpc-endpoint-security-group-broker-${Identifier}
+      GroupDescription: VPC endpoint Security Group
+      VpcId: !Ref BrokerVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref BrokerSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: !GetAtt BrokerVpc.CidrBlock
+
+  ResourceGatewaySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub broker-vpc-resource-gateway-security-group-${Identifier}
+      GroupDescription: Resource Gateway Security Group
+      VpcId: !Ref BrokerVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 8883
+          ToPort: 8883
+          DestinationSecurityGroupId: !Ref LoadBalancerSecurityGroup
+
+  # MQTT and the health checks to the broker
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub broker-vpc-nlb-security-group-${Identifier}
+      GroupDescription: MQTT broker load balancer - MQTT over TLS from the resource gateway only
+      VpcId: !Ref BrokerVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 1883
+          ToPort: 1883
+          DestinationSecurityGroupId: !Ref BrokerSecurityGroup
+
+  LoadBalancerFromResourceGateway:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref LoadBalancerSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8883
+      ToPort: 8883
+      SourceSecurityGroupId: !Ref ResourceGatewaySecurityGroup
+
+  # HTTPS to the interface endpoints (inside the VPC) and to Amazon S3 through the gateway endpoint
+  BrokerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub broker-vpc-mqtt-broker-security-group-${Identifier}
+      GroupDescription: MQTT broker - MQTT from the load balancer only
+      VpcId: !Ref BrokerVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !GetAtt BrokerVpc.CidrBlock
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          DestinationPrefixListId: !Ref S3PrefixListId
+
+  BrokerFromLoadBalancer:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref BrokerSecurityGroup
+      IpProtocol: tcp
+      FromPort: 1883
+      ToPort: 1883
+      SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+
+  # ---------- BROKER IMAGE (ECR PULL THROUGH CACHE) ----------
+  # Amazon ECR Public has no VPC endpoint, so the broker pulls the image from a pull through cache rule in the private registry.
+  PullThroughCacheRule:
+    Type: AWS::ECR::PullThroughCacheRule
+    Properties:
+      EcrRepositoryPrefix: !Sub ${Identifier}-ecr-public
+      UpstreamRegistryUrl: public.ecr.aws
+
+  # <prefix>/<ECR Public repository>, without the tag and digest
+  BrokerRepository:
+    Type: AWS::ECR::Repository
+    # checkov:skip=CKV_AWS_51:Tag immutability would stop the pull through cache from refreshing the tag; the broker pulls by digest.
+    # checkov:skip=CKV_AWS_136:Holds a public upstream image; AES256 encryption is enough and avoids a customer managed key.
+    DeletionPolicy: Delete
+    Properties:
+      RepositoryName: !Join
+        - /
+        - - !Ref PullThroughCacheRule
+          - !Select [0, !Split [':', !Select [0, !Split ['@', !Ref BrokerImage]]]]
+      ImageTagMutability: MUTABLE
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  # ---------- MQTT BROKER INSTANCE ----------
+  # Mosquitto on one EC2 instance, behind an internal NLB.
+  # MQTT over TLS ends at the load balancer, and continues as MQTT to the instance inside the broker VPC.
+  # User data pulls the image at first boot: the endpoints, the repository and the egress rules must exist first.
+  BrokerInstance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - EcrApiEndpoint
+      - EcrDkrEndpoint
+      - SsmEndpoint
+      - SsmMessagesEndpoint
+      - S3GatewayEndpoint
+      - WorkloadSubnetRouteTablea
+      - BrokerRepository
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref BrokerInstanceType
+      SubnetId: !Ref WorkloadSubneta
+      IamInstanceProfile: !Ref BrokerInstanceProfile
+      SecurityGroupIds:
+        - !Ref BrokerSecurityGroup
+      EbsOptimized: true
+      Monitoring: true
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            Encrypted: true
+            VolumeType: gp3
+      UserData: !Ref BrokerUserData
+      Tags:
+        - Key: Name
+          Value: !Sub mqtt-broker-${Identifier}
+
+  # ---------- NETWORK LOAD BALANCER ----------
+  BrokerLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    # checkov:skip=CKV_AWS_91:Demo load balancer; the resource configuration's access log records every connection from the proxy
+    Properties:
+      Name: !Sub nlb-mqtt-${Identifier}
+      Type: network
+      Scheme: internal
+      Subnets:
+        - !Ref WorkloadSubneta
+        - !Ref WorkloadSubnetb
+      SecurityGroups:
+        - !Ref LoadBalancerSecurityGroup
+      LoadBalancerAttributes:
+        # One broker instance, in one Availability Zone; the resource gateway connects from both
+        - Key: load_balancing.cross_zone.enabled
+          Value: 'true'
+
+  BrokerListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref BrokerLoadBalancer
+      Port: 8883
+      Protocol: TLS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref BrokerTargetGroup
+
+  BrokerTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub tg-mqtt-${Identifier}
+      Port: 1883
+      Protocol: TCP
+      TargetType: instance
+      VpcId: !Ref BrokerVpc
+      HealthCheckProtocol: TCP
+      TargetGroupAttributes:
+        # The broker sees the load balancer as the source, so its security group can reference the load balancer's
+        - Key: preserve_client_ip.enabled
+          Value: 'false'
+      Targets:
+        - Id: !Ref BrokerInstance
+
+  # ========== VPC RESOURCE (MQTT BROKER) ==========
+  ResourceGateway:
+    Type: AWS::VpcLattice::ResourceGateway
+    Properties:
+      Name: !Sub resource-gateway-${Identifier}
+      VpcIdentifier: !Ref BrokerVpc
+      SubnetIds:
+        - !Ref ResourceGatewaySubneta
+        - !Ref ResourceGatewaySubnetb
+      IpAddressType: IPV4
+      SecurityGroupIds:
+        - !Ref ResourceGatewaySecurityGroup
+
+  # Verifies DomainName, which covers mqtt.<DomainName> and any other resource configuration under it.
+  # The TXT record goes under the verified domain: _<token>.<DomainName>.
+  DomainVerification:
+    Type: AWS::VpcLattice::DomainVerification
+    Properties:
+      DomainName: !Ref DomainName
+
+  DomainVerificationFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/domain-verification-${Identifier}
+      RetentionInDays: 7
+
+  DomainVerificationFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub domain-verification-role-${Identifier}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-domain-verification
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt DomainVerificationFunctionLogGroup.Arn
+              - Effect: Allow
+                Action: vpc-lattice:GetDomainVerification
+                Resource: !GetAtt DomainVerification.Arn
+
+  # Packaged by the Makefile with a boto3 that includes GetDomainVerification (the Lambda runtime may ship an older one)
+  DomainVerificationFunction:
+    Type: AWS::Lambda::Function
+    # checkov:skip=CKV_AWS_173:No secrets in the environment
+    Properties:
+      FunctionName: !Sub domain-verification-${Identifier}
+      Description: Returns the TXT record of the VPC Lattice domain verification
+      Runtime: python3.14
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt DomainVerificationFunctionRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref DomainVerificationFunctionLogGroup
+      Code: .build/domain_verification
+
+  # Fn::GetAtt can't read the name and value inside TxtMethodConfig, so the function reads them
+  DomainVerificationTxtRecord:
+    Type: Custom::DomainVerificationTxtRecord
+    Properties:
+      ServiceToken: !GetAtt DomainVerificationFunction.Arn
+      DomainVerificationId: !GetAtt DomainVerification.Id
+
+  DomainVerificationRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref PublicHostedZoneId
+      Name: !Sub ${DomainVerificationTxtRecord.TxtRecordName}.${DomainName}
+      Type: TXT
+      TTL: '300'
+      ResourceRecords:
+        - !Sub '"${DomainVerificationTxtRecord.TxtRecordValue}"'
+
+  MqttResourceConfiguration:
+    Type: AWS::VpcLattice::ResourceConfiguration
+    DependsOn: DomainVerificationRecord
+    Properties:
+      Name: !Sub resource-config-mqtt-${Identifier}
+      ResourceConfigurationType: SINGLE
+      ResourceGatewayId: !GetAtt ResourceGateway.Id
+      ProtocolType: TCP
+      PortRanges:
+        - '8883'
+      CustomDomainName: !Sub mqtt.${DomainName}
+      DomainVerificationId: !GetAtt DomainVerification.Id
+      ResourceConfigurationDefinition:
+        DnsResource:
+          DomainName: !GetAtt BrokerLoadBalancer.DNSName
+          IpAddressType: IPV4
+
+  # Private DNS: mqtt.<DomainName> resolves to VPC Lattice in the ingress VPC (its association allows verified domains)
+  MqttServiceNetworkAssociation:
+    Type: AWS::VpcLattice::ServiceNetworkResourceAssociation
+    Properties:
+      ResourceConfigurationId: !GetAtt MqttResourceConfiguration.Id
+      ServiceNetworkId: !Ref ServiceNetworkId
+      PrivateDnsEnabled: true
+
+Outputs:
+  BrokerVpcId:
+    Description: Broker VPC
+    Value: !Ref BrokerVpc
+  MqttEndpoint:
+    Description: Custom domain name of the MQTT broker (VPC resource)
+    Value: !Sub mqtt.${DomainName}:8883

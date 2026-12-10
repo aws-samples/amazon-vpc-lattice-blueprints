@@ -1,0 +1,230 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: 2010-09-09
+Description: Network - the VPC Lattice service network (AWS_IAM) with access logging, the ingress VPC where the proxy runs (security groups and VPC association), and the private hosted zone the proxy resolves the services in
+Transform: 'AWS::LanguageExtensions'
+
+Parameters:
+  Identifier:
+    Type: String
+    Description: Project identifier
+    Default: public-ingress
+  DomainName:
+    Type: String
+    Description: Domain the pattern serves (for example, edge.example.com)
+  ClientCidrBlocks:
+    Type: CommaDelimitedList
+    Description: IPv4 ranges allowed to reach the proxy listeners (HTTPS and MQTT)
+    Default: 0.0.0.0/0
+
+Mappings:
+  AzToIndex:
+    a:
+      Index: 0
+    b:
+      Index: 1
+
+Resources:
+  # ========== VPC LATTICE SERVICE NETWORK ==========
+  ServiceNetwork:
+    Type: AWS::VpcLattice::ServiceNetwork
+    Properties:
+      Name: !Sub service-network-${Identifier}
+      AuthType: AWS_IAM
+
+  # Any principal of this account, from the ingress VPC only. Each service narrows it down (backends.yaml).
+  ServiceNetworkAuthPolicy:
+    Type: AWS::VpcLattice::AuthPolicy
+    Properties:
+      ResourceIdentifier: !Ref ServiceNetwork
+      Policy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: vpc-lattice-svcs:Invoke
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:PrincipalAccount: !Ref AWS::AccountId
+                vpc-lattice-svcs:SourceVpc: !Ref IngressVpc
+
+  # ---------- ACCESS LOGGING ----------
+  AccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/vpclattice/${Identifier}
+      RetentionInDays: 7
+
+  # Service network scope: every request to the services
+  AccessLogSubscription:
+    Type: AWS::VpcLattice::AccessLogSubscription
+    Properties:
+      ResourceIdentifier: !Ref ServiceNetwork
+      DestinationArn: !GetAtt AccessLogGroup.Arn
+
+  # ========== INGRESS VPC ==========
+  # Two public subnets for the proxy, no NAT gateway: the proxy reaches VPC Lattice through the VPC association
+  IngressVpc:
+    Type: AWS::EC2::VPC
+    # checkov:skip=CKV2_AWS_11:Demo VPC; the proxy, AWS WAF and VPC Lattice access logs record every request
+    # checkov:skip=CKV2_AWS_12:The default security group is unused; every resource has its own security group
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub ingress-vpc-${Identifier}
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ingress-vpc-igw-${Identifier}
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref IngressVpc
+      InternetGatewayId: !Ref InternetGateway
+
+  'Fn::ForEach::PublicSubnets':
+    - AZ
+    - [a, b]
+    - 'PublicSubnet${AZ}':
+        Type: AWS::EC2::Subnet
+        Properties:
+          VpcId: !Ref IngressVpc
+          AvailabilityZone: !Select [!FindInMap [AzToIndex, !Ref AZ, Index], !GetAZs '']
+          CidrBlock: !Select [!FindInMap [AzToIndex, !Ref AZ, Index], !Cidr [!GetAtt IngressVpc.CidrBlock, 2, 8]]
+          Tags:
+            - Key: Name
+              Value: !Sub ingress-vpc-public-${AZ}-${Identifier}
+      'PublicRouteTable${AZ}':
+        Type: AWS::EC2::RouteTable
+        Properties:
+          VpcId: !Ref IngressVpc
+          Tags:
+            - Key: Name
+              Value: !Sub ingress-vpc-public-rt-${AZ}-${Identifier}
+      'PublicDefaultRoute${AZ}':
+        Type: AWS::EC2::Route
+        DependsOn: InternetGatewayAttachment
+        Properties:
+          RouteTableId: !Ref
+            'Fn::Sub': 'PublicRouteTable${AZ}'
+          DestinationCidrBlock: 0.0.0.0/0
+          GatewayId: !Ref InternetGateway
+      'PublicSubnetRouteTable${AZ}':
+        Type: AWS::EC2::SubnetRouteTableAssociation
+        Properties:
+          SubnetId: !Ref
+            'Fn::Sub': 'PublicSubnet${AZ}'
+          RouteTableId: !Ref
+            'Fn::Sub': 'PublicRouteTable${AZ}'
+
+  # ---------- SECURITY GROUP (PROXY) ----------
+  ProxySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ingress-vpc-proxy-security-group-${Identifier}
+      GroupDescription: ELB for Envoy proxy - HTTPS and MQTT listeners
+      VpcId: !Ref IngressVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 8883
+          ToPort: 8883
+          CidrIp: 0.0.0.0/0
+
+  # HTTPS and MQTT over TLS from each client range
+  'Fn::ForEach::ClientRanges':
+    - Cidr
+    - !Ref ClientCidrBlocks
+    - 'ProxyHttpsFrom&{Cidr}':
+        Type: AWS::EC2::SecurityGroupIngress
+        Properties:
+          GroupId: !Ref ProxySecurityGroup
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref Cidr
+      'ProxyMqttFrom&{Cidr}':
+        Type: AWS::EC2::SecurityGroupIngress
+        Properties:
+          GroupId: !Ref ProxySecurityGroup
+          IpProtocol: tcp
+          FromPort: 8883
+          ToPort: 8883
+          CidrIp: !Ref Cidr
+
+  # ---------- VPC LATTICE ACCESS (INGRESS VPC) ----------
+  # Traffic from the proxy only. The egress rule to the loopback address removes the default allow-all egress.
+  VpcLatticeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ingress-vpc-vpclattice-security-group-${Identifier}
+      GroupDescription: VPC Lattice association - traffic from the proxy only
+      VpcId: !Ref IngressVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref ProxySecurityGroup
+        - IpProtocol: tcp
+          FromPort: 8883
+          ToPort: 8883
+          SourceSecurityGroupId: !Ref ProxySecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+
+  # Private DNS for verified domains only: mqtt.<DomainName> (the resource configuration's custom domain name) resolves to VPC Lattice in this VPC
+  ServiceNetworkVpcAssociation:
+    Type: AWS::VpcLattice::ServiceNetworkVpcAssociation
+    Properties:
+      ServiceNetworkIdentifier: !Ref ServiceNetwork
+      VpcIdentifier: !Ref IngressVpc
+      SecurityGroupIds:
+        - !Ref VpcLatticeSecurityGroup
+      PrivateDnsEnabled: true
+      DnsOptions:
+        PrivateDnsPreference: VERIFIED_DOMAINS_ONLY
+
+  # ---------- PRIVATE DNS (INGRESS VPC) ----------
+  # Each service name to its VPC Lattice service (records in backends.yaml). The proxy resolves the Host header here, so a new service needs a record, not a proxy change.
+  PrivateHostedZone:
+    Type: AWS::Route53::HostedZone
+    # checkov:skip=CKV2_AWS_38:Private hosted zone, DNSSEC signing applies to public zones
+    # checkov:skip=CKV2_AWS_39:Demo private hosted zone, query logging not needed
+    Properties:
+      Name: !Ref DomainName
+      VPCs:
+        - VPCId: !Ref IngressVpc
+          VPCRegion: !Ref AWS::Region
+
+Outputs:
+  ServiceNetworkId:
+    Description: VPC Lattice service network
+    Value: !GetAtt ServiceNetwork.Id
+  AccessLogGroup:
+    Description: VPC Lattice access log group
+    Value: !Ref AccessLogGroup
+  IngressVpcId:
+    Description: Ingress VPC, where the proxy runs
+    Value: !Ref IngressVpc
+  IngressSubnets:
+    Description: Public subnets of the proxy
+    Value: !Join [',', [!Ref PublicSubneta, !Ref PublicSubnetb]]
+  ProxySecurityGroupId:
+    Description: Security group of the proxy
+    Value: !Ref ProxySecurityGroup
+  PrivateHostedZoneId:
+    Description: Private hosted zone of the ingress VPC
+    Value: !Ref PrivateHostedZone

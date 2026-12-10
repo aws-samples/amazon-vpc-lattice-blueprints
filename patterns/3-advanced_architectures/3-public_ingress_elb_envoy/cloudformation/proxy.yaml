@@ -1,0 +1,263 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: 2010-09-09
+Description: Proxy - the internet-facing ELB for Envoy proxy in the ingress VPC, with AWS WAF, its ACM certificate association, its Envoy configuration, its log groups and the public wildcard record of DomainName
+Transform: 'AWS::LanguageExtensions'
+
+# The custom resource's function code is a local path that the Makefile packages (aws cloudformation package)
+Metadata:
+  cfn-lint:
+    config:
+      ignore_checks:
+        - W3002
+
+Parameters:
+  Identifier:
+    Type: String
+    Description: Project identifier
+    Default: public-ingress
+  DomainName:
+    Type: String
+    Description: Domain the pattern serves (for example, edge.example.com)
+  PublicHostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Public hosted zone of DomainName, for the wildcard record
+  CertificateArn:
+    Type: String
+    Description: ACM certificate that covers *.<DomainName>
+  ProxyRoleArn:
+    Type: String
+    Description: Role of the proxy (common.yaml)
+  IngressSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Public subnets of the ingress VPC (network.yaml)
+  ProxySecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group of the proxy (network.yaml)
+  BootstrapConfiguration:
+    Type: String
+    Description: Base64 of ../application/envoy/bootstrap.yaml, the configuration the proxy is created with
+  ConfigurationBucket:
+    Type: String
+    Description: Bucket that holds the rendered Envoy configuration (common.yaml)
+  ConfigurationKey:
+    Type: String
+    Description: Key of the rendered ../application/envoy/envoy.yaml.tpl in ConfigurationBucket; it changes with the content, so a new configuration updates the ProxyConfiguration resource
+
+Resources:
+  # ========== AWS WAF ==========
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub web-acl-${Identifier}
+      Scope: REGIONAL
+      DefaultAction:
+        Allow: {}
+      Rules:
+        - Name: aws-common-rule-set
+          Priority: 10
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            CloudWatchMetricsEnabled: true
+            MetricName: aws-common-rule-set
+            SampledRequestsEnabled: true
+        - Name: aws-known-bad-inputs
+          Priority: 20
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesKnownBadInputsRuleSet
+          VisibilityConfig:
+            CloudWatchMetricsEnabled: true
+            MetricName: aws-known-bad-inputs
+            SampledRequestsEnabled: true
+        - Name: rate-limit-per-ip
+          Priority: 30
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: 1000
+              AggregateKeyType: IP
+          VisibilityConfig:
+            CloudWatchMetricsEnabled: true
+            MetricName: rate-limit-per-ip
+            SampledRequestsEnabled: true
+      VisibilityConfig:
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub web-acl-${Identifier}
+        SampledRequestsEnabled: true
+
+  # AWS WAF requires the log group name to start with aws-waf-logs-
+  WafLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub aws-waf-logs-${Identifier}
+      RetentionInDays: 7
+
+  WafLogging:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Properties:
+      ResourceArn: !GetAtt WebAcl.Arn
+      LogDestinationConfigs:
+        - !GetAtt WafLogGroup.Arn
+
+  # ========== ELB FOR ENVOY PROXY ==========
+  # Envoy application logs (the proxy role can write here only)
+  ProxyLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/elb-proxy/envoy-proxy-${Identifier}
+      RetentionInDays: 7
+
+  # The proxy starts with the bootstrap configuration, because a listener can only name the ACM certificate once it is associated, and the association needs the proxy first.
+  # ProxyConfiguration then loads the configuration with the TLS listeners. The bootstrap configuration never changes, so CloudFormation never updates it over the loaded one.
+  # The web ACL can only be set at creation.
+  Proxy:
+    Type: AWS::ElasticLoadBalancingProxy::Proxy
+    # The cfn-lint resource specification does not include ELB for Envoy proxy yet
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks:
+            - E3006
+    DependsOn: ProxyLogGroup
+    Properties:
+      Name: !Sub envoy-proxy-${Identifier}
+      Type: envoy
+      ProxyVersion: '1.40'
+      RoleArn: !Ref ProxyRoleArn
+      IpAddressingConfiguration:
+        Ipv4Addressability: internet-facing
+        Ipv6Addressability: 'off'
+      Subnets: !Ref IngressSubnets
+      SecurityGroups:
+        - !Ref ProxySecurityGroupId
+      Attributes:
+        - Key: waf.web_acl_arn
+          Value: !GetAtt WebAcl.Arn
+        - Key: waf.fail_open.enabled
+          Value: 'false'
+      ConfigurationFile:
+        ConfigurationBytes: !Ref BootstrapConfiguration
+
+  CertificateAssociation:
+    Type: AWS::ElasticLoadBalancingProxy::CertificateAssociation
+    # The cfn-lint resource specification does not include ELB for Envoy proxy yet
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks:
+            - E3006
+    Properties:
+      ProxyArn: !GetAtt Proxy.Arn
+      CertificateArn: !Ref CertificateArn
+
+  # ---------- ENVOY CONFIGURATION ----------
+  # Loads the configuration with the TLS listeners once the certificate association is active, and waits until the proxy has validated and propagated it.
+  # A new ConfigurationKey loads a new configuration; a failed one rolls back.
+  ProxyConfigurationFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/proxy-configuration-${Identifier}
+      RetentionInDays: 7
+
+  ProxyConfigurationFunctionRole:
+    Type: AWS::IAM::Role
+    # The cfn-lint IAM action list does not include ELB for Envoy proxy yet
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks:
+            - W3037
+    Properties:
+      RoleName: !Sub proxy-configuration-role-${Identifier}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: load-proxy-configuration
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt ProxyConfigurationFunctionLogGroup.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ConfigurationBucket}/${ConfigurationKey}
+              - Effect: Allow
+                Action:
+                  - elasticloadbalancing:GetProxy
+                  - elasticloadbalancing:ListCertificateAssociations
+                  - elasticloadbalancing:UpdateProxyConfiguration
+                  - elasticloadbalancing:GetProxyUpdate
+                Resource: !GetAtt Proxy.Arn
+
+  # Packaged by the Makefile with a boto3 that includes ELB for Envoy (the Lambda runtime may ship an older one)
+  ProxyConfigurationFunction:
+    Type: AWS::Lambda::Function
+    # checkov:skip=CKV_AWS_173:No secrets in the environment
+    Properties:
+      FunctionName: !Sub proxy-configuration-${Identifier}
+      Description: Loads the Envoy configuration into the ELB for Envoy proxy
+      Runtime: python3.14
+      Handler: index.handler
+      Timeout: 900
+      Role: !GetAtt ProxyConfigurationFunctionRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref ProxyConfigurationFunctionLogGroup
+      Code: .build/proxy_configuration
+
+  ProxyConfiguration:
+    Type: Custom::ProxyConfiguration
+    DependsOn: CertificateAssociation
+    Properties:
+      ServiceToken: !GetAtt ProxyConfigurationFunction.Arn
+      ServiceTimeout: 900
+      ProxyArn: !GetAtt Proxy.Arn
+      CertificateArn: !Ref CertificateArn
+      ConfigurationBucket: !Ref ConfigurationBucket
+      ConfigurationKey: !Ref ConfigurationKey
+
+  # ---------- DNS ----------
+  # Public DNS: every name under the domain goes to the proxy
+  PublicWildcardRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref PublicHostedZoneId
+      Name: !Sub '*.${DomainName}'
+      Type: CNAME
+      TTL: '300'
+      ResourceRecords:
+        - !GetAtt Proxy.DnsName
+
+Outputs:
+  ProxyArn:
+    Description: ELB for Envoy proxy
+    Value: !GetAtt Proxy.Arn
+  ProxyDnsName:
+    Description: DNS name of the proxy
+    Value: !GetAtt Proxy.DnsName
+  ProxyLogGroup:
+    Description: Envoy application log group
+    Value: !Ref ProxyLogGroup
+  WafLogGroup:
+    Description: AWS WAF log group
+    Value: !Ref WafLogGroup

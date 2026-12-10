@@ -1,0 +1,2 @@
+# ELB for Envoy (elb-proxy) is in boto3 1.44.15 and later; the Lambda runtime may ship an older one
+boto3==1.44.22
