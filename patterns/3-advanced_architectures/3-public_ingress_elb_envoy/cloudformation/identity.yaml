@@ -1,0 +1,199 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: 2010-09-09
+Description: Identities - the workloads' AWS credentials (IAM Roles Anywhere trust anchor, profile and one role per workload) and the users' (Amazon Cognito user pool, app client, identity pool and users role)
+Transform: 'AWS::LanguageExtensions'
+
+Parameters:
+  Identifier:
+    Type: String
+    Description: Project identifier
+    Default: public-ingress
+  TrustDomain:
+    Type: String
+    Description: SPIFFE trust domain of the workloads (spiffe://<TrustDomain>/ns/prod/sa/<workload>)
+    Default: example.org
+  SpiffeCaCertificate:
+    Type: String
+    Description: PEM certificate of the CA that issues the workloads' X.509 SVIDs (make certificates generates a test CA). The proxy trusts the same CA for mutual TLS.
+
+Resources:
+  # ========== WORKLOAD AWS CREDENTIALS (IAM ROLES ANYWHERE) ==========
+  # Workloads exchange their SPIFFE certificate for temporary credentials of their own IAM role, and sign their requests to VPC Lattice themselves.
+  # Each role can invoke any VPC Lattice service; the service network and the services' auth policies grant the access.
+  TrustAnchor:
+    Type: AWS::RolesAnywhere::TrustAnchor
+    Properties:
+      Name: !Sub spiffe-${Identifier}
+      Enabled: true
+      Source:
+        SourceType: CERTIFICATE_BUNDLE
+        SourceData:
+          X509CertificateData: !Ref SpiffeCaCertificate
+
+  # Test workloads: billing (orders, payments and MQTT) and reporting (orders only).
+  # The trust policy accepts only certificates from the trust anchor whose URI SAN is that workload's SPIFFE ID.
+  'Fn::ForEach::Workloads':
+    - Workload
+    - [billing, reporting]
+    - 'Workload${Workload}Role':
+        Type: AWS::IAM::Role
+        Properties:
+          RoleName: !Sub workload-${Workload}-${Identifier}
+          Description: !Sub IAM Roles Anywhere role of spiffe://${TrustDomain}/ns/prod/sa/${Workload}
+          AssumeRolePolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Principal:
+                  Service: rolesanywhere.amazonaws.com
+                Action:
+                  - sts:AssumeRole
+                  - sts:TagSession
+                  - sts:SetSourceIdentity
+                Condition:
+                  ArnEquals:
+                    aws:SourceArn: !GetAtt TrustAnchor.TrustAnchorArn
+                  StringEquals:
+                    aws:PrincipalTag/x509SAN/URI: !Sub spiffe://${TrustDomain}/ns/prod/sa/${Workload}
+          # Any VPC Lattice service: the service network association and the auth policies decide which ones it reaches
+          Policies:
+            - PolicyName: invoke-vpc-lattice
+              PolicyDocument:
+                Version: '2012-10-17'
+                Statement:
+                  - Effect: Allow
+                    Action: vpc-lattice-svcs:Invoke
+                    Resource: '*'
+
+  WorkloadsProfile:
+    Type: AWS::RolesAnywhere::Profile
+    Properties:
+      Name: !Sub workloads-${Identifier}
+      Enabled: true
+      RoleArns:
+        - !GetAtt WorkloadbillingRole.Arn
+        - !GetAtt WorkloadreportingRole.Arn
+
+  # ========== USER IDENTITY (AMAZON COGNITO) ==========
+  # Users sign in to this pool. They send its access token in x-user-token, which the proxy validates with the pool's JWKS,
+  # and exchange its ID token for AWS credentials of their own (identity pool, below) to sign the request.
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    # checkov:skip=CKV_AWS_351:Demo pool for short-lived test users created and deleted by test.sh; MFA would block the scripted sign-in
+    Properties:
+      UserPoolName: !Sub user-pool-${Identifier}
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+
+  CliClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub cli-client-${Identifier}
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  # ========== USER AWS CREDENTIALS (AMAZON COGNITO IDENTITY POOL) ==========
+  # Users exchange their ID token for temporary credentials of the users role, and sign their requests to VPC Lattice themselves.
+  # Authenticated identities only, enhanced (simplified) flow only, and a server-side check that the token has not been revoked.
+  IdentityPool:
+    Type: AWS::Cognito::IdentityPool
+    Properties:
+      IdentityPoolName: !Sub users-${Identifier}
+      AllowUnauthenticatedIdentities: false
+      AllowClassicFlow: false
+      CognitoIdentityProviders:
+        - ClientId: !Ref CliClient
+          ProviderName: !GetAtt UserPool.ProviderName
+          ServerSideTokenCheck: true
+
+  # Attributes for access control: the session carries the user's sub claim as the principal tag sub.
+  # The orders auth policy compares it with x-caller-id, which the proxy takes from the access token.
+  IdentityPoolPrincipalTag:
+    Type: AWS::Cognito::IdentityPoolPrincipalTag
+    Properties:
+      IdentityPoolId: !Ref IdentityPool
+      IdentityProviderName: !GetAtt UserPool.ProviderName
+      UseDefaults: false
+      PrincipalTags:
+        sub: sub
+
+  IdentityPoolRoles:
+    Type: AWS::Cognito::IdentityPoolRoleAttachment
+    Properties:
+      IdentityPoolId: !Ref IdentityPool
+      Roles:
+        authenticated: !GetAtt UsersRole.Arn
+
+  # Every signed-in user gets credentials for this role, in a session tagged with the user's sub.
+  # Only this identity pool's authenticated identities can assume it.
+  UsersRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub users-${Identifier}
+      Description: Amazon Cognito identity pool role of the signed-in users
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: cognito-identity.amazonaws.com
+            Action:
+              - sts:AssumeRoleWithWebIdentity
+              - sts:TagSession
+            Condition:
+              StringEquals:
+                cognito-identity.amazonaws.com:aud: !Ref IdentityPool
+              ForAnyValue:StringLike:
+                cognito-identity.amazonaws.com:amr: authenticated
+      # Any VPC Lattice service: the service network association and the auth policies decide which ones it reaches
+      Policies:
+        - PolicyName: invoke-vpc-lattice
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: vpc-lattice-svcs:Invoke
+                Resource: '*'
+
+Outputs:
+  TrustAnchorArn:
+    Description: IAM Roles Anywhere trust anchor (the SPIFFE CA)
+    Value: !GetAtt TrustAnchor.TrustAnchorArn
+  ProfileArn:
+    Description: IAM Roles Anywhere profile of the workload roles
+    Value: !GetAtt WorkloadsProfile.ProfileArn
+  'Fn::ForEach::WorkloadOutputs':
+    - Workload
+    - [billing, reporting]
+    - 'Workload${Workload}RoleArn':
+        Description: !Sub Role of the ${Workload} workload
+        Value: !GetAtt [!Sub 'Workload${Workload}Role', Arn]
+  UsersRoleArn:
+    Description: Role of the signed-in users
+    Value: !GetAtt UsersRole.Arn
+  UserPoolId:
+    Description: Amazon Cognito user pool
+    Value: !Ref UserPool
+  ClientId:
+    Description: App client of the user pool (USER_PASSWORD_AUTH, no secret)
+    Value: !Ref CliClient
+  IdentityPoolId:
+    Description: Amazon Cognito identity pool
+    Value: !Ref IdentityPool
+  LoginProvider:
+    Description: Login provider name of the user pool in the identity pool
+    Value: !GetAtt UserPool.ProviderName
+  Issuer:
+    Description: Issuer of the user pool's tokens, which the proxy validates
+    Value: !GetAtt UserPool.ProviderURL

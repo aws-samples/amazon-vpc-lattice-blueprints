@@ -1,0 +1,191 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: 2010-09-09
+Description: Backends (HTTPS) - the orders and payments services (AWS Lambda) published in the service network with their custom domain names and auth policies, the invoke permissions of the workload and user roles, and their records in the ingress VPC's private hosted zone
+Transform: 'AWS::LanguageExtensions'
+
+# The Lambda code is a local path, uploaded by 'aws cloudformation package' (see the Makefile)
+Metadata:
+  cfn-lint:
+    config:
+      ignore_checks:
+        - W3002
+
+Parameters:
+  Identifier:
+    Type: String
+    Description: Project identifier
+    Default: public-ingress
+  DomainName:
+    Type: String
+    Description: Domain the pattern serves (for example, edge.example.com)
+  CertificateArn:
+    Type: String
+    Description: ACM certificate that covers *.<DomainName>
+  ServiceNetworkId:
+    Type: String
+    Description: VPC Lattice service network (network.yaml)
+  PrivateHostedZoneId:
+    Type: String
+    Description: Private hosted zone of the ingress VPC (network.yaml)
+  LambdaRoleArn:
+    Type: String
+    Description: Execution role of the functions (common.yaml)
+  WorkloadBillingRoleArn:
+    Type: String
+    Description: Role of the billing workload (identity.yaml)
+  WorkloadReportingRoleArn:
+    Type: String
+    Description: Role of the reporting workload (identity.yaml)
+  UsersRoleArn:
+    Type: String
+    Description: Role of the signed-in users (identity.yaml)
+
+Mappings:
+  Services:
+    Orders:
+      Name: orders
+      Description: Orders service behind VPC Lattice
+    Payments:
+      Name: payments
+      Description: Payments service behind VPC Lattice
+
+Resources:
+  # ========== VPC LATTICE SERVICES (HTTPS) ==========
+  # Per service:
+  # - Function (code in ../application/lambda, packaged with aws cloudformation package),
+  # - VPC Lattice target group, service with its custom domain name <name>.<DomainName>, and HTTPS listener,
+  # - VPC Lattice service network association, and its A and AAAA records in the ingress VPC's private hosted zone.
+  'Fn::ForEach::Services':
+    - Service
+    - [Orders, Payments]
+    - '${Service}Function':
+        Type: AWS::Lambda::Function
+        # checkov:skip=CKV_AWS_173:No secrets in the environment
+        Properties:
+          FunctionName: !Join ['-', [provider-function, !FindInMap [Services, !Ref Service, Name], !Ref Identifier]]
+          Description: !FindInMap [Services, !Ref Service, Description]
+          Runtime: python3.14
+          Handler: !Join ['', [!FindInMap [Services, !Ref Service, Name], .lambda_handler]]
+          Role: !Ref LambdaRoleArn
+          Code: ../application/lambda
+      '${Service}TargetGroup':
+        Type: AWS::VpcLattice::TargetGroup
+        Properties:
+          Name: !Join ['-', [target-group, !FindInMap [Services, !Ref Service, Name], !Ref Identifier]]
+          Type: LAMBDA
+          Config:
+            LambdaEventStructureVersion: V2
+          Targets:
+            - Id: !GetAtt [!Sub '${Service}Function', Arn]
+      '${Service}Service':
+        Type: AWS::VpcLattice::Service
+        Properties:
+          Name: !Join ['-', [service, !FindInMap [Services, !Ref Service, Name], !Ref Identifier]]
+          AuthType: AWS_IAM
+          CustomDomainName: !Join ['.', [!FindInMap [Services, !Ref Service, Name], !Ref DomainName]]
+          CertificateArn: !Ref CertificateArn
+      '${Service}Listener':
+        Type: AWS::VpcLattice::Listener
+        Properties:
+          Name: https-listener
+          Protocol: HTTPS
+          Port: 443
+          ServiceIdentifier: !Ref
+            'Fn::Sub': '${Service}Service'
+          DefaultAction:
+            Forward:
+              TargetGroups:
+                - TargetGroupIdentifier: !Ref
+                    'Fn::Sub': '${Service}TargetGroup'
+                  Weight: 100
+      '${Service}ServiceAssociation':
+        Type: AWS::VpcLattice::ServiceNetworkServiceAssociation
+        Properties:
+          ServiceIdentifier: !Ref
+            'Fn::Sub': '${Service}Service'
+          ServiceNetworkIdentifier: !Ref ServiceNetworkId
+      'Fn::ForEach::RecordTypes':
+        - RecordType
+        - [A, AAAA]
+        - '${Service}Record${RecordType}':
+            Type: AWS::Route53::RecordSet
+            Properties:
+              HostedZoneId: !Ref PrivateHostedZoneId
+              Name: !Join ['.', [!FindInMap [Services, !Ref Service, Name], !Ref DomainName]]
+              Type: !Ref RecordType
+              AliasTarget:
+                DNSName: !GetAtt [!Sub '${Service}Service', DnsEntry.DomainName]
+                HostedZoneId: !GetAtt [!Sub '${Service}Service', DnsEntry.HostedZoneId]
+                EvaluateTargetHealth: false
+
+  # ========== VPC LATTICE SERVICE AUTH POLICIES ==========
+  # Two kinds of principals (identity.yaml), created in an earlier stack so IAM has propagated them: VPC Lattice validates every principal of an auth policy when the policy is written.
+  # - Workload roles (IAM Roles Anywhere): the workload signs the request itself. The condition ties the request to the
+  #   certificate the proxy authenticated: x-caller-id (set by the proxy from that certificate) must be the SPIFFE ID of
+  #   the certificate the credentials came from.
+  # - The users role (Amazon Cognito identity pool): the user signs the request itself. The condition ties the request to
+  #   the access token the proxy validated: x-caller-id (set by the proxy from that token) must be the sub the identity
+  #   pool tagged the session with.
+  # The proxy signs nothing and no statement allows its role.
+
+  # orders: both workloads, and the users
+  OrdersAuthPolicy:
+    Type: AWS::VpcLattice::AuthPolicy
+    Properties:
+      ResourceIdentifier: !Ref OrdersService
+      Policy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowWorkloadRoles
+            Effect: Allow
+            Principal:
+              AWS:
+                - !Ref WorkloadBillingRoleArn
+                - !Ref WorkloadReportingRoleArn
+            Action: vpc-lattice-svcs:Invoke
+            Resource: !Sub ${OrdersService.Arn}/*
+            Condition:
+              StringEquals:
+                vpc-lattice-svcs:RequestHeader/x-caller-id: ${aws:PrincipalTag/x509SAN/URI}
+          - Sid: AllowUsers
+            Effect: Allow
+            Principal:
+              AWS: !Ref UsersRoleArn
+            Action: vpc-lattice-svcs:Invoke
+            Resource: !Sub ${OrdersService.Arn}/*
+            Condition:
+              StringEquals:
+                vpc-lattice-svcs:RequestHeader/x-caller-id: ${aws:PrincipalTag/sub}
+
+  # payments: billing only
+  PaymentsAuthPolicy:
+    Type: AWS::VpcLattice::AuthPolicy
+    Properties:
+      ResourceIdentifier: !Ref PaymentsService
+      Policy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowWorkloadRoles
+            Effect: Allow
+            Principal:
+              AWS: !Ref WorkloadBillingRoleArn
+            Action: vpc-lattice-svcs:Invoke
+            Resource: !Sub ${PaymentsService.Arn}/*
+            Condition:
+              StringEquals:
+                vpc-lattice-svcs:RequestHeader/x-caller-id: ${aws:PrincipalTag/x509SAN/URI}
+
+Outputs:
+  OrdersServiceArn:
+    Description: orders service
+    Value: !GetAtt OrdersService.Arn
+  PaymentsServiceArn:
+    Description: payments service
+    Value: !GetAtt PaymentsService.Arn
+  OrdersEndpoint:
+    Description: Public endpoint of the orders service
+    Value: !Sub https://orders.${DomainName}
+  PaymentsEndpoint:
+    Description: Public endpoint of the payments service
+    Value: !Sub https://payments.${DomainName}

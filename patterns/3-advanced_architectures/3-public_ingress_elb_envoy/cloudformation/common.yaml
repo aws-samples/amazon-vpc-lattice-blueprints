@@ -1,0 +1,125 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: 2010-09-09
+Description: Common items - S3 bucket for the packaged Lambda code, and the roles of the Lambda functions, the MQTT broker and the ELB for Envoy proxy (created first, so IAM has propagated them before the services use them)
+
+Parameters:
+  Identifier:
+    Type: String
+    Description: Project identifier. It is part of the proxy name, which ELB for Envoy limits to 32 characters.
+    Default: public-ingress
+    AllowedPattern: ^[a-z0-9][a-z0-9-]{0,18}[a-z0-9]$
+    ConstraintDescription: Use 2 to 20 lowercase letters, digits or hyphens, not starting or ending with a hyphen.
+
+Resources:
+  # ---------- ARTIFACTS BUCKET (aws cloudformation package) ----------
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    # checkov:skip=CKV_AWS_18:Short-lived bucket holding packaged demo Lambda code, access logging not needed
+    # checkov:skip=CKV_AWS_21:Packaged artifacts are re-uploaded on every deploy, versioning not needed
+    DeletionPolicy: Delete
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ---------- LAMBDA FUNCTIONS (backends.yaml: orders, payments) ----------
+  # One execution role for both functions: CloudWatch Logs only
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub provider-function-role-${Identifier}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  # ---------- MQTT BROKER (broker.yaml: instance) ----------
+  # Pulls the broker image from the ECR pull through cache (repositories under <Identifier>-ecr-public/), and Session Manager for troubleshooting.
+  # BatchImportUpstreamImage lets the first pull fetch the image from ECR Public.
+  BrokerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub mqtt-broker-role-${Identifier}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: pull-broker-image
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchImportUpstreamImage
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${Identifier}-ecr-public/*
+
+  BrokerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub mqtt-broker-profile-${Identifier}
+      Roles:
+        - !Ref BrokerRole
+
+  # ---------- PROXY (proxy.yaml: ELB for Envoy proxy) ----------
+  # The proxy uses this role to publish its logs only
+  ProxyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub proxy-role-${Identifier}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: elasticloadbalancing.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: publish-envoy-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/elb-proxy/envoy-proxy-${Identifier}
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/elb-proxy/envoy-proxy-${Identifier}:log-stream:*
+
+Outputs:
+  ArtifactsBucket:
+    Description: S3 bucket for the packaged Lambda code
+    Value: !Ref ArtifactsBucket
+  LambdaRoleArn:
+    Description: Execution role of the orders and payments functions
+    Value: !GetAtt LambdaRole.Arn
+  BrokerInstanceProfile:
+    Description: Instance profile of the MQTT broker
+    Value: !Ref BrokerInstanceProfile
+  ProxyRoleArn:
+    Description: Role of the ELB for Envoy proxy
+    Value: !GetAtt ProxyRole.Arn
