@@ -3,7 +3,7 @@
 
 Terraform implementation of the Public Ingress with ELB for Envoy pattern. For the architecture, the identity paths and the testing steps, see the [pattern README](../README.md).
 
-> **Note**: Terraform doesn't manage the ELB for Envoy proxy itself: its Cloud Control (`awscc`) resource fails to update the proxy configuration. `deploy.sh` creates the proxy and loads its configuration with the AWS CLI; Terraform manages everything else, including the certificate association and the public wildcard record.
+> **Note**: Terraform doesn't manage the ELB for Envoy proxy itself. `deploy.sh` creates the proxy and loads its configuration with the AWS CLI; Terraform manages everything else, including the certificate association and the public wildcard record.
 
 ## Prerequisites
 
@@ -95,7 +95,7 @@ cd ..
 ## Requirements
 
 | Name | Version |
-| ---- | ------- |
+|------|---------|
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.3.0 |
 | <a name="requirement_archive"></a> [archive](#requirement\_archive) | >= 2.8.1 |
 | <a name="requirement_aws"></a> [aws](#requirement\_aws) | >= 6.75.0 |
@@ -107,7 +107,7 @@ cd ..
 ## Providers
 
 | Name | Version |
-| ---- | ------- |
+|------|---------|
 | <a name="provider_archive"></a> [archive](#provider\_archive) | >= 2.8.1 |
 | <a name="provider_aws"></a> [aws](#provider\_aws) | >= 6.75.0 |
 | <a name="provider_awscc"></a> [awscc](#provider\_awscc) | >= 1.112.0 |
@@ -118,7 +118,7 @@ cd ..
 ## Modules
 
 | Name | Source | Version |
-| ---- | ------ | ------- |
+|------|--------|---------|
 | <a name="module_broker_vpc"></a> [broker\_vpc](#module\_broker\_vpc) | aws-ia/vpc/aws | = 4.9.0 |
 | <a name="module_broker_vpc_endpoints"></a> [broker\_vpc\_endpoints](#module\_broker\_vpc\_endpoints) | ../../../tf_modules/vpc_endpoints | n/a |
 | <a name="module_ingress_vpc"></a> [ingress\_vpc](#module\_ingress\_vpc) | aws-ia/vpc/aws | = 4.9.0 |
@@ -128,7 +128,7 @@ cd ..
 ## Resources
 
 | Name | Type |
-| ---- | ---- |
+|------|------|
 | [aws_cloudwatch_log_group.proxy](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_log_group) | resource |
 | [aws_cloudwatch_log_group.vpclattice_access_logs](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_log_group) | resource |
 | [aws_cloudwatch_log_group.waf](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_log_group) | resource |
@@ -231,7 +231,7 @@ cd ..
 ## Inputs
 
 | Name | Description | Type | Default | Required |
-| ---- | ----------- | ---- | ------- | :------: |
+|------|-------------|------|---------|:--------:|
 | <a name="input_certificate_arn"></a> [certificate\_arn](#input\_certificate\_arn) | ARN of an issued ACM certificate in `aws_region` that covers `*.<domain_name>` (a wildcard certificate). The proxy listeners and the custom domain names of both VPC Lattice services use it. | `string` | n/a | yes |
 | <a name="input_domain_name"></a> [domain\_name](#input\_domain\_name) | Domain in the `public_hosted_zone_id` zone that the pattern serves (for example, edge.example.com). Clients reach orders.<domain\_name>, payments.<domain\_name> and mqtt.<domain\_name>. | `string` | n/a | yes |
 | <a name="input_public_hosted_zone_id"></a> [public\_hosted\_zone\_id](#input\_public\_hosted\_zone\_id) | ID of an existing Amazon Route 53 public hosted zone in this account that contains `domain_name` (for example, Z0123456789ABCDEFGHIJ). The pattern adds the public wildcard record for `domain_name` and the TXT record that verifies `domain_name` in VPC Lattice to it. | `string` | n/a | yes |
@@ -244,7 +244,7 @@ cd ..
 ## Outputs
 
 | Name | Description |
-| ---- | ----------- |
+|------|-------------|
 | <a name="output_cognito"></a> [cognito](#output\_cognito) | Amazon Cognito user pool, app client and identity pool for the user path. |
 | <a name="output_endpoints"></a> [endpoints](#output\_endpoints) | Public endpoints to target during testing. |
 | <a name="output_log_groups"></a> [log\_groups](#output\_log\_groups) | CloudWatch log groups: VPC Lattice access logs (service network), Envoy application logs and AWS WAF logs. |
