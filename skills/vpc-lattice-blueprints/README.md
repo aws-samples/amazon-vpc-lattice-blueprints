@@ -40,7 +40,7 @@ The skill never derives a checkout path from its installed directory and never f
 |---|---|
 | Manifest source repository | https://github.com/aws-samples/amazon-vpc-lattice-blueprints |
 | Manifest source revision | commit `5009984` (tag `v1.1.0`) |
-| Manifest SHA-256 | `e47a173a1ccea05cbea6e421c5aaab50b4743d0ceb4c905e5e7824893a5355e2` |
+| Manifest SHA-256 | `7c8430e549c744322be675fdc5935fad4f0b3d00556792915963fca754bfee64` |
 | Snapshot generated | 2026-10-26 |
 
 Maintainers: when `blueprint.yaml` changes, regenerate the snapshot and update this table:

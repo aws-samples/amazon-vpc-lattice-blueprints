@@ -78,6 +78,18 @@ patterns:
           VPC endpoint, without a service network. Consumer hosts encapsulate
           traffic in GENEVE and reach the provider's real IP addresses; only
           the consumer can initiate connections.
+      - name: Public Ingress with ELB for Envoy
+        description: >
+          An internet-facing ELB for Envoy proxy in front of a service network.
+          The proxy authenticates workloads (SPIFFE client certificates) and
+          users (Amazon Cognito access tokens). Workloads sign their own
+          requests with IAM Roles Anywhere credentials from the same
+          certificate, and users with Amazon Cognito identity pool credentials;
+          the proxy never signs. It re-originates MQTT over TLS from devices
+          with mutual TLS to a broker shared as a VPC resource. Custom domain
+          names on the services and the resource configuration let it reach
+          them without per-service routes.
+        iac: [CloudFormation, Terraform]
 
   - name: Auth Policies & SigV4
     description: >
