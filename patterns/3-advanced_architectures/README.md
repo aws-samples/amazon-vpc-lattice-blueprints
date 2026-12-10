@@ -18,6 +18,7 @@ This section demonstrates advanced Amazon VPC Lattice patterns that go beyond st
 |---------|-------------|-------------|
 | [1. Centralized VPC Endpoints](./1-centralized_vpc_endpoints/) | Centralize interface VPC endpoints in a shared VPC and reach them from consumer VPCs through VPC Lattice VPC Resources | CloudFormation, Terraform |
 | [2. Network Segment Access with Tunnel Endpoints](./2-network_segment_tunnel_endpoint/) | Share a whole network segment (CIDR ranges) as a CIDR-type resource configuration and reach it through a Tunnel VPC endpoint, with GENEVE on the consumer | CloudFormation, Terraform |
+| [3. Public Ingress with ELB for Envoy](./3-public_ingress_elb_envoy/) | Reach VPC Lattice services and VPC resources from the internet through an ELB for Envoy proxy that authenticates workloads and users | CloudFormation, Terraform |
 
 ## Next Steps
 
