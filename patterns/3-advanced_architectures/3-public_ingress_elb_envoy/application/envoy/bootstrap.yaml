@@ -1,0 +1,34 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# Configuration the proxy is created with (terraform/deploy.sh, or make deploy-proxy in cloudformation/). A listener can only name the ACM certificate once it is associated with the proxy, so the proxy starts with this placeholder.
+# Port 80 is not open in the proxy security group.
+static_resources:
+  listeners:
+  - name: bootstrap
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 80
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: bootstrap
+          route_config:
+            name: bootstrap
+            virtual_hosts:
+            - name: bootstrap
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                direct_response:
+                  status: 503
+                  body:
+                    inline_string: "The TLS configuration is not loaded yet\n"
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
